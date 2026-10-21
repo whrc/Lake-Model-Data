@@ -8,6 +8,8 @@ import re
 import datetime
 import os
 import shlex
+import sys
+from pathlib import Path
 from functools import partial
 import numpy as np
 from scipy.stats import loguniform, uniform
@@ -21,15 +23,283 @@ import glob
 import argparse
 import yaml
 
-class Auxilary_scripts():
-    def parse_univariate_file(self,filepath, variable_name):
-   
-    
-            file=pd.read_csv(filepath, delimiter=r"\s+", skiprows=7, index_col=None, header=None)
-            file.columns=['year', 'month', 'day', 'hour', 'integration_time', 'depth', variable_name]
-            file['Date'] = pd.to_datetime({'Year': file['year'], 'Month': file['month'], 'Day':file['day']})
+# generate_inflow_outflow.py (Lake-Model-Data/data/)
+_GIF_DIR = Path(__file__).resolve().parent.parent / "data"
+if str(_GIF_DIR) not in sys.path:
+    sys.path.insert(0, str(_GIF_DIR))
+import generate_inflow_outflow as _gif  # noqa: E402
 
-            return file
+
+# Map YAML inflow SA target names → InflowStatic field (temp → inflow_temp_offset_c)
+_INFLOW_TARGET_ATTR = {
+    "width": "width",
+    "U": "u",
+    "sal": "sal",
+    "Ux": "ux",
+    "Uy": "uy",
+    "DOC": "doc",
+    "POC": "poc",
+    "POCL": "poc",
+    "DIC": "dic",
+    "CH4": "ch4",
+    "O2": "o2",
+}
+
+_INFLOW_TARGET_OUTPUT_COL = {
+    "width": "width",
+    "U": "U",
+    "sal": "sal",
+    "Ux": "Ux",
+    "Uy": "Uy",
+    "DOC": "DOC",
+    "POC": "POC",
+    "POCL": "POC",
+    "DIC": "DIC",
+    "CH4": "CH4",
+    "O2": "O2",
+    "temp": "temp",
+}
+
+# SA control flags in inflow_targets (not written to tributary static fields)
+_INFLOW_CONTROL_TARGETS = frozenset({"dynamic_level", "dynamic_water_level"})
+
+
+# LAKE driving_params_mod.f90: outflow level == missing_value disables level-tracking outflow.
+_LAKE_MISSING_VALUE = -999.0
+
+
+def _parse_dynamic_level_flag(value) -> bool:
+    """Truthy → tribheat=3 + leaky-bucket level; 0 / false → tribheat=2 fixed-level profiles."""
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    try:
+        return bool(int(float(value)))
+    except (TypeError, ValueError):
+        return bool(value)
+
+# Tribheat=3 bulk inflow: when flow direction is unspecified (-999), write 0 for Ux/Uy so
+# LAKE does not treat tributary direction as ``missing_value`` while concentrations use -999.
+_INFLOW_UX_UY_MISSING_TO_ZERO_ATTRS = ("ux", "uy")
+_INFLOW_UX_UY_MISSING_TO_ZERO_COLS = ("Ux", "Uy")
+
+
+def _apply_inflow_ux_uy_zero_if_missing(istatic: _gif.InflowStatic) -> None:
+    for attr in _INFLOW_UX_UY_MISSING_TO_ZERO_ATTRS:
+        v = getattr(istatic, attr, None)
+        if v is None:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if np.isclose(fv, -999.0, rtol=0.0, atol=0.5):
+            setattr(istatic, attr, 0.0)
+
+
+def _inflow_df_ux_uy_missing_to_zero(inflows_df: pd.DataFrame) -> None:
+    """In-place: -999 / NaN in Ux, Uy columns → 0 (after ``fillna(-999)`` in generate_inflow_outflow)."""
+    for col in _INFLOW_UX_UY_MISSING_TO_ZERO_COLS:
+        if col not in inflows_df.columns:
+            continue
+        num = pd.to_numeric(inflows_df[col], errors="coerce")
+        arr = num.to_numpy(dtype=float, copy=True)
+        bad = np.isnan(arr) | np.isclose(arr, -999.0, rtol=0.0, atol=0.5)
+        inflows_df.loc[bad, col] = 0.0
+
+
+def _format_lake_setup_patch_value(v) -> str:
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int) and not isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float):
+        if v == 0.0:
+            return "0."
+        if abs(v) >= 1e4 or (0 < abs(v) < 1e-4):
+            return f"{v:.10g}"
+        s = f"{v:g}"
+        if "." not in s and "e" not in s.lower():
+            return s + "."
+        return s
+    return str(v).strip()
+
+
+def _patch_lake_setup_dat(setup_file: str, updates: dict) -> None:
+    """Rewrite or insert LAKE ``*_setup.dat`` keyword lines (first token = keyword)."""
+    if not updates:
+        return
+    pending = {k: _format_lake_setup_patch_value(val) for k, val in updates.items()}
+    with open(setup_file, "r") as f:
+        lines = f.readlines()
+    out = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#") or not s:
+            out.append(line)
+            continue
+        parts = s.split()
+        kw0 = parts[0]
+        if kw0 in pending:
+            out.append(f"{kw0} {pending.pop(kw0)}\n")
+        else:
+            out.append(line)
+    if pending:
+        insert_at = len(out)
+        for i, line in enumerate(out):
+            if line.strip() == "end":
+                insert_at = i
+                break
+        extra = [f"{k} {v}\n" for k, v in pending.items()]
+        out[insert_at:insert_at] = extra
+    with open(setup_file, "w") as f:
+        f.writelines(out)
+
+
+def _gif_options_from_conf(conf: dict) -> dict:
+    raw = conf.get("generate_inflow_outflow_options") or {}
+    kw: dict = {}
+
+    if raw.get("lat") is not None:
+        kw["latitude_deg"] = float(raw["lat"])
+    lp = raw.get("leaky_params")
+    if lp is not None:
+        kw["leaky_params"] = tuple(float(lp[i]) for i in range(3))
+    if raw.get("warm_temp_threshold_c") is not None:
+        kw["warm_temp_threshold_c"] = float(raw["warm_temp_threshold_c"])
+    if raw.get("cold_lock_days") is not None:
+        kw["cold_lock_days"] = int(raw["cold_lock_days"])
+    if raw.get("level_smooth_window") is not None:
+        kw["level_smooth_window"] = int(raw["level_smooth_window"])
+    if raw.get("level_smooth_sigma") is not None:
+        kw["level_smooth_sigma"] = float(raw["level_smooth_sigma"])
+    if raw.get("min_level_m") is not None:
+        kw["min_level_m"] = float(raw["min_level_m"])
+    if raw.get("show_plots"):
+        kw["show_plots"] = bool(raw["show_plots"])
+    return kw
+
+
+def _is_meteo_air_temp_placeholder(value) -> bool:
+    """Values like -9999 mean zero offset (inflow temp = air temperature only)."""
+    try:
+        return float(value) <= -900.0
+    except (TypeError, ValueError):
+        return True
+
+
+def _lake_combined_output_indicates_failure(text: str) -> bool:
+    """LAKE/Fortran builds often exit with status 0 after ``STOP``; detect abort from stdout/stderr."""
+    t = (text or "").lower()
+    return (
+        "fortran runtime error" in t
+        or "error termination" in t
+        or "there is no water and ice layers" in t
+        # LAKE typo / alternate spelling observed in diagnostics
+        or "warining in bathym:" in t
+        or "warning in bathym:" in t
+        or "unknown keyword [" in t
+        or "not all necessary parameters are present in setup &" in t
+    )
+
+
+def _line_is_all_integer_tokens(s: str) -> bool:
+    s = (s or "").strip()
+    if not s or s.startswith("#"):
+        return False
+    for tok in s.split():
+        try:
+            int(tok)
+        except ValueError:
+            return False
+    return True
+
+
+def _normalize_ntribin_itribloc_block(
+    setup_file: str,
+    quadrants: list,
+) -> None:
+    """LAKE/N_tribin: Fortran reads tributary grid quadrant indices immediately after ``N_tribin N``.
+
+    Templates often have ``N_tribin 0`` with no following line; when SA sets ``N_tribin`` to a
+    positive count, ``read(*,*) itribloc(...)`` would otherwise consume the next keyword line
+    (e.g. ``N_triblev``) and fail with \"Bad integer for item 1\".
+
+    This removes blank lines, orphaned integer-only lines, and stray ``itribloc`` lines after
+    ``N_tribin``, then inserts a single line with ``N`` integers (LAKE quadrant 1–4 per tributary).
+
+    References: ``LAKE_NSF/source/model/driving_params_mod.f90`` (CASE ``N_tribin``).
+    """
+    with open(setup_file, "r") as f:
+        lines = [ln.rstrip("\n\r") for ln in f.readlines()]
+
+    idx = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("#") or not s:
+            continue
+        parts = s.split()
+        if len(parts) >= 2 and parts[0] == "N_tribin":
+            idx = i
+            break
+
+    if idx is None:
+        raise ValueError(f"N_tribin not found in setup file {setup_file!r}")
+
+    n_from_file = int(lines[idx].strip().split()[1])
+    if n_from_file <= 0:
+        return
+
+    qs = [int(q) for q in quadrants]
+    while len(qs) < n_from_file:
+        qs.append(qs[-1] if qs else 1)
+    qs = qs[:n_from_file]
+
+    remove = set()
+    j = idx + 1
+    while j < len(lines):
+        s = lines[j].strip()
+        if s == "" or s.startswith("#"):
+            remove.add(j)
+            j += 1
+            continue
+        if _line_is_all_integer_tokens(s):
+            remove.add(j)
+            j += 1
+            continue
+        break
+
+    new_lines = lines[: idx + 1] + [" ".join(str(q) for q in qs)] + [
+        lines[k] for k in range(len(lines)) if k > idx and k not in remove
+    ]
+
+    with open(setup_file, "w") as f:
+        f.write("\n".join(new_lines) + "\n")
+
+
+class Auxilary_scripts():
+    def parse_univariate_file(self, filepath, variable_name):
+        try:
+            if os.path.getsize(filepath) == 0:
+                return None
+            file = pd.read_csv(
+                filepath, delimiter=r"\s+", skiprows=7, index_col=None, header=None
+            )
+        except (pd.errors.EmptyDataError, ValueError):
+            return None
+        file.columns = [
+            "year",
+            "month",
+            "day",
+            "hour",
+            "integration_time",
+            "depth",
+            variable_name,
+        ]
+        file["Date"] = pd.to_datetime(
+            {"Year": file["year"], "Month": file["month"], "Day": file["day"]}
+        )
+
+        return file
     def parse_layer_file(self,filepath):
     
         layers=pd.read_csv(filepath, delimiter=r"\s+", skiprows=19, index_col=None, header=None)
@@ -211,7 +481,7 @@ class SensitivityAnalysis():
                     # Skip lines starting with #
                     continue
 
-                elif line.startswith("end"):
+                if line.startswith("end"):
                     # Stop processing further lines after encountering "end"
                     if value_updated==False:
                         file.write(f'{target} {new_value}\n{line}\n')
@@ -219,14 +489,18 @@ class SensitivityAnalysis():
                         file.write(line + "\n")
                     break
 
-                elif (line.split()[0] == "fileinflow" or line.split()[0] == "fileoutflow") and new_value is None:
+                parts = line.split()
+                kw = parts[0] if parts else ""
+
+                if (kw == "fileinflow" or kw == "fileoutflow") and new_value is None:
                     file.write(f"#{line}\n")
                     value_updated = True
                     continue
-                elif target in line and not is_mult:
+                elif kw == target and not is_mult:
                     file.write(f"{target} {new_value}\n")
                     value_updated = True
-                elif target in line and is_mult:
+                    continue
+                elif kw == target and is_mult:
                     if isinstance(new_value, list):
 
                         file.write(f"{target} {len(new_value)} \n")
@@ -236,12 +510,14 @@ class SensitivityAnalysis():
                         file.write(f"{target} {len(new_value)} \n")
                         file.write(new_value.to_string(index=False, header=False) + "\n")
                     target_section = True
+                    continue
                 elif re.match(r'^\d', line) and target_section:
                     continue
                 elif not re.match(r'^\d', line) and target_section:
                     target_section = False
                     file.write(line + "\n")
                     value_updated = True
+                    continue
                 else:
                     # Copy the line as is
                     file.write(line + "\n")
@@ -283,47 +559,248 @@ class SensitivityAnalysis():
         samples = np.array(samples)
 
         return samples.transpose()
-    
-    def mod_inflows_outflows_steady_state(self, path_to_meteo_file, setup_file, inflow_keys, inflow_values, 
-                                          years_to_apply=None, months_to_apply=None):
-        
-        #values are going to be a dictionary where each key will be about
-        inflows_path = path_to_meteo_file.split('.dat')[0]+'_inflows.dat'
-        outflows_path = path_to_meteo_file.split('.dat')[0]+'_outflows.dat'
-        meteo_df = pd.read_csv(path_to_meteo_file)
-        num_lines = len(meteo_df)
-        inflows_df = pd.DataFrame(columns=['Date', 'width', 'U', 'temp', 'sal', 'Ux', 'Uy', 'DOC', 'POC', 'DIC', 'CH4', 'O2'])
-        inflows_df['Date'] = pd.to_datetime(meteo_df[['Year', 'Month', 'Day']]).dt.strftime('%Y%m%d')
-        inflows_df = inflows_df.fillna(-999)
-        
+
+    def mod_inflows_via_generate_inflow_outflow(
+        self,
+        path_to_meteo_file,
+        setup_file,
+        driver_file,
+        inflow_keys,
+        inflow_values,
+        years_to_apply=None,
+        months_to_apply=None,
+    ):
+        """
+        Write ``*_inflows.dat`` / ``*_outflows.dat`` using ``Lake-Model-Data/data/generate_inflow_outflow.py``.
+        ``inflow_*`` sample values override tributary scalars (``InflowStatic``).
+        ``dynamic_level`` in ``inflow_targets`` selects the LAKE tributary mode:
+
+        - ``dynamic_level=1``: tribheat=3 bulk format + leaky-bucket outflow ``level``
+        - ``dynamic_level=0`` and ``U`` > 0: tribheat=2 time-dependent profile format
+          (discharge ``U`` converted to velocity)
+        - ``dynamic_level=0`` and ``U`` == 0: tribheat=0 (tributaries off; no inflow/outflow
+          files). Fixed ``h10`` is enforced via driver ``trib_inflow -9999``.
+
+        Optional YAML block ``generate_inflow_outflow_options`` controls bucket / smoothing /
+        geometry defaults.
+
+        ``dttribupdate`` in the LAKE setup (days between tributary file reads) is set to
+        ``dttribupdate_days`` from that block, or top-level ``dttribupdate_days``, default **1.0**
+        to match daily ``generate_inflow_outflow`` rows. It must be **> 0** (required for
+        tribheat=2/3 updates; tribheat=3 also divides by ``dttribupdate * 86400`` when applying
+        outflow ``level``).
+
+        If ``inflow_years`` / ``inflow_months`` are set, rows outside that calendar window have
+        perturbed inflow columns zeroed (legacy ``mod_inflows_outflows_steady_state`` behavior).
+        """
+        path_to_meteo_file = str(path_to_meteo_file)
+        driver_file = str(driver_file)
+        meteo_raw = pd.read_csv(path_to_meteo_file)
+
         if years_to_apply is None:
-            years_to_apply = meteo_df['Year'].unique()
-        
+            years_allowed = set(meteo_raw["Year"].unique())
+        else:
+            years_allowed = set(years_to_apply)
         if months_to_apply is None:
-            months_to_apply = meteo_df['Month'].unique()
-        #populate inflow columns based on supplied dictionary
-        for key, value in zip(inflow_keys, inflow_values): 
-            inflows_df.loc[(pd.to_datetime(inflows_df['Date']).dt.year.isin(years_to_apply)) & 
-                           (pd.to_datetime(inflows_df['Date']).dt.month.isin(months_to_apply)), key] = value
-            
-            inflows_df.loc[~(pd.to_datetime(inflows_df['Date']).dt.year.isin(years_to_apply)) | 
-                           ~(pd.to_datetime(inflows_df['Date']).dt.month.isin(months_to_apply)), key] = 0
+            months_allowed = set(meteo_raw["Month"].unique())
+        else:
+            months_allowed = set(months_to_apply)
 
-        inflows_df.to_csv(inflows_path, index=False, sep=' ', header=False)
-        outflows_df = pd.DataFrame(columns=['Date', 'width', 'U'])
-        outflows_df['Date'] = inflows_df['Date']
-        outflows_df['width'] = inflows_df['width']
-        outflows_df['U'] = inflows_df['U']
-        outflows_df.to_csv(outflows_path, index=False, sep=' ', header=False)
+        meteo_path = Path(path_to_meteo_file)
+        inflow_basename = meteo_path.stem + "_inflows.dat"
+        outflow_basename = meteo_path.stem + "_outflows.dat"
+        meteo_dir = meteo_path.parent.resolve()
+        inflows_path = str(meteo_dir / inflow_basename)
+        outflows_path = str(meteo_dir / outflow_basename)
 
-        self.process_file_and_update_value(setup_file, target='tribheat', new_value=2)
-        #self.process_file_and_update_value(setup_file, target='tribheat', new_value=0)
-        #self.find_target(["N_tribin"],1,1)
-        self.process_file_and_update_value(setup_file, target='N_triblev', new_value=1)
-        self.process_file_and_update_value(setup_file, target='iefflloc', new_value=1)
-        self.process_file_and_update_value(setup_file, target='fileinflow', new_value=inflows_path.split('/')[-1])
-        self.process_file_and_update_value(setup_file, target='fileoutflow', new_value=outflows_path.split('/')[-1])
-    
+        opts = dict(self.conf.get("generate_inflow_outflow_options") or {})
+        for ck, dk in (
+            ("inflow_depth", "inflow_depth"),
+            ("outflow_depth", "outflow_depth"),
+            ("depth0", "depth0"),
+            ("sal", "sal"),
+        ):
+            if dk not in opts and self.conf.get(ck) is not None:
+                opts[dk] = self.conf[ck]
+
+        istatic = _gif.InflowStatic()
+        for yaml_key, attr in (
+            ("inflow_depth", "depth"),
+            ("sal", "sal"),
+            ("ux", "ux"),
+            ("uy", "uy"),
+            ("doc", "doc"),
+            ("poc", "poc"),
+            ("dic", "dic"),
+            ("ch4", "ch4"),
+            ("o2", "o2"),
+            ("width", "width"),
+            ("u", "u"),
+        ):
+            if yaml_key in opts:
+                setattr(istatic, attr, float(opts[yaml_key]))
+
+        ostatic = _gif.OutflowStatic()
+        if "depth0" in opts:
+            ostatic.depth0 = float(opts["depth0"])
+        if "outflow_depth" in opts:
+            ostatic.depth = float(opts["outflow_depth"])
+
+        inflow_temp_offset_c = 0.0
+        use_dynamic_level = True
+        for key, raw_val in zip(inflow_keys, inflow_values):
+            if str(key) in _INFLOW_CONTROL_TARGETS:
+                use_dynamic_level = _parse_dynamic_level_flag(raw_val)
+                continue
+            if key == "temp":
+                if not _is_meteo_air_temp_placeholder(raw_val):
+                    inflow_temp_offset_c = float(raw_val)
+                continue
+
+            attr = _INFLOW_TARGET_ATTR.get(str(key))
+            if attr is None:
+                raise ValueError(
+                    f"Unsupported inflow target '{key}'. "
+                    f"Supported: {_INFLOW_TARGET_ATTR.keys()}; use 'temp' for offset from air "
+                    f"temperature (°C), or values <= -900 for zero offset (air T only)."
+                )
+            setattr(istatic, attr, float(raw_val))
+
+        _apply_inflow_ux_uy_zero_if_missing(istatic)
+
+        # Q=0 + fixed level: skip tributary files entirely (tribheat=0). Water level is still
+        # relaxed toward driver h10 via trib_inflow=-9999 in BATHYMETRY (lake.f90).
+        disable_tributaries = (not use_dynamic_level) and float(istatic.u) == 0.0
+
+        gif_kw = _gif_options_from_conf(self.conf)
+        gif_kw["use_dynamic_level"] = use_dynamic_level
+
+        if disable_tributaries:
+            tribheat = 0
+            inflow_basename = None
+            outflow_basename = None
+        else:
+            inflows_df, outflows_df = _gif.generate_inflow_outflow(
+                path_to_meteo_file,
+                driver_file,
+                inflows_path,
+                outflows_path,
+                inflow_static=istatic,
+                outflow_static=ostatic,
+                inflow_temp_offset_c=inflow_temp_offset_c,
+                **gif_kw,
+            )
+            _inflow_df_ux_uy_missing_to_zero(inflows_df)
+
+            dt = pd.to_datetime(inflows_df["Date"].astype(str), format="%Y%m%d")
+            inside = dt.dt.year.isin(years_allowed) & dt.dt.month.isin(months_allowed)
+            outside_mask = ~inside.to_numpy()
+
+            if outside_mask.any():
+                for tgt in inflow_keys:
+                    if str(tgt) in _INFLOW_CONTROL_TARGETS:
+                        continue
+                    col = _INFLOW_TARGET_OUTPUT_COL.get(str(tgt))
+                    if col is None or col not in inflows_df.columns:
+                        continue
+                    inflows_df.loc[outside_mask, col] = 0.0
+
+            inflows_df.to_csv(inflows_path, index=False, sep=" ", header=False)
+            outflows_df.to_csv(outflows_path, index=False, sep=" ", header=False)
+
+            # tribheat=3 bulk + level tracking for dynamic; tribheat=2 profiles for fixed level
+            tribheat = 3 if use_dynamic_level else 2
+
+        self.process_file_and_update_value(setup_file, target="tribheat", new_value=tribheat)
+        self.process_file_and_update_value(setup_file, target="N_tribin", new_value=1)
+        self.process_file_and_update_value(setup_file, target="N_triblev", new_value=1)
+        self.process_file_and_update_value(setup_file, target="iefflloc", new_value=1)
+        self.process_file_and_update_value(setup_file, target="fileinflow", new_value=inflow_basename)
+        self.process_file_and_update_value(
+            setup_file, target="fileoutflow", new_value=outflow_basename
+        )
+
+        if not disable_tributaries:
+            dtt_days = opts.get("dttribupdate_days")
+            if dtt_days is None:
+                dtt_days = self.conf.get("dttribupdate_days", 1.0)
+            dtt_days = float(dtt_days)
+            if dtt_days <= 0:
+                raise ValueError(
+                    "dttribupdate_days must be > 0 for tribheat=2/3 "
+                    "(LAKE requires a tributary update interval; tribheat=3 also divides by "
+                    "dttribupdate * 86400 s when applying outflow level)."
+                )
+            self.process_file_and_update_value(
+                setup_file, target="dttribupdate", new_value=dtt_days
+            )
+
+        quad_raw = (
+            self.conf.get("inflow_tributary_locations")
+            or self.conf.get("inflow_tributary_quadrants")
+        )
+        if quad_raw is None:
+            tributary_quadrants = [1]
+        else:
+            tributary_quadrants = [int(x) for x in quad_raw]
+        _normalize_ntribin_itribloc_block(setup_file, tributary_quadrants)
+        self._configure_lake_water_level_mode(
+            setup_file, driver_file, use_dynamic_level
+        )
+
+    def _configure_lake_water_level_mode(
+        self, setup_file: str, driver_file: str, use_dynamic_level: bool
+    ) -> None:
+        """
+        Align LAKE setup/driver with SA ``dynamic_level`` flag.
+
+        Dynamic (leaky-bucket): tribheat=3 bulk files with time-varying outflow ``level``,
+        driver ``trib_inflow -9999`` (level target comes from outflow file).
+
+        Fixed with flow: tribheat=2 time-dependent profile files. Fixed Q=0: tribheat=0
+        (tributaries disabled). In both fixed cases driver ``trib_inflow -9999`` relaxes
+        water depth toward ``h10``.
+        """
+        self.process_file_and_update_value(driver_file, target="trib_inflow", new_value=-9999.0)
+        self.process_file_and_update_value(driver_file, target="effl_outflow", new_value=0)
+
+        if use_dynamic_level:
+            self._apply_dynamic_level_setup_patches(setup_file)
+            return
+
+        raw = self.conf.get("fixed_level_lake_setup_patch")
+        if raw is None:
+            updates = {"deadvol": 0}
+        elif isinstance(raw, dict):
+            updates = {k: v for k, v in raw.items() if v is not None}
+        else:
+            raise ValueError(
+                "fixed_level_lake_setup_patch must be a mapping of setup keywords to values"
+            )
+        if updates:
+            _patch_lake_setup_dat(setup_file, updates)
+
+    def _apply_dynamic_level_setup_patches(self, setup_file: str) -> None:
+        """
+        Adjust the copied ``{project_name}_setup.dat`` for tribheat=3 + leaky-bucket ``level``
+        outflow (same project tree; no alternate -dyn template).
+
+        ``dynamic_level_lake_setup_patch`` in YAML: mapping of setup keywords to values.
+        If the key is **omitted**, no automatic patches are applied. Use
+        ``dynamic_level_lake_setup_patch: {deadvol: 0.15}`` (or other keywords) to override
+        setup values. Use ``dynamic_level_lake_setup_patch: {}`` explicitly for no patches.
+        """
+        raw = self.conf.get("dynamic_level_lake_setup_patch")
+        if raw is None:
+            return
+        elif isinstance(raw, dict) and len(raw) == 0:
+            return
+        else:
+            updates = {k: v for k, v in raw.items() if v is not None}
+        if not updates:
+            return
+        _patch_lake_setup_dat(setup_file, updates)
+
     def run_lake(self, run_name, run_dir):
         """Runs the model for each single model seperately """
         try:
@@ -364,6 +841,13 @@ class SensitivityAnalysis():
         for process in processes:
             process.join()
 
+        failed = [(i, processes[i]) for i in range(len(processes)) if processes[i].exitcode != 0]
+        if failed:
+            names = [(self.run_names[i], proc.exitcode) for i, proc in failed]
+            raise RuntimeError(
+                "One or more model runs exited with a non-zero code: "
+                + ", ".join(f"{name} (exit={code})" for name, code in names)
+            )
         print("All experiments ran successfully.")
 
     def change_morphometry(self, morphometry_name, setup_file, driver_file, ngrid_out_interval = 0.2):
@@ -522,9 +1006,15 @@ class SensitivityAnalysis():
                 self.change_morphometry(self.sa_morphometry_names[i], setup_file, driver_file, ngrid_out_interval = 0.2)
 
             if self.conf['modules']['inflows_outflows']:
-                self.mod_inflows_outflows_steady_state(meteo_file, setup_file, 
-                                                       self.conf['inflow_targets'], self.inflows_samle_matrix[i],
-                                                       self.conf['inflow_years'], self.conf['inflow_months'])
+                self.mod_inflows_via_generate_inflow_outflow(
+                    meteo_file,
+                    setup_file,
+                    driver_file,
+                    self.conf['inflow_targets'],
+                    self.inflows_samle_matrix[i],
+                    self.conf['inflow_years'],
+                    self.conf['inflow_months'],
+                )
             
             if not self.conf['modules']['inflows_outflows']:
                 self.process_file_and_update_value(setup_file, target='tribheat', new_value=0)
@@ -586,10 +1076,11 @@ class SensitivityAnalysis():
         }
         with PdfPages(self.plots_output) as pdf:
             for var in plotting_vars:
-                plt.figure(figsize=(12, 6))
+                fig, ax = plt.subplots(figsize=(12, 6))
+                depth_label = "depth avg."
+                plotted_any = False
 
                 for run_dir, run_name in zip(self.run_dirs, self.run_names):
-            
                     path_to_file = os.path.join(run_dir, varfile[var])
 
                     if not os.path.exists(path_to_file):
@@ -597,32 +1088,62 @@ class SensitivityAnalysis():
                         continue
 
                     parsed_file = au.parse_univariate_file(path_to_file, var)
+                    if parsed_file is None or len(parsed_file) == 0:
+                        print(
+                            f"File {path_to_file} empty or unreadable. Skipping..."
+                        )
+                        continue
+                    if var not in parsed_file.columns:
+                        print(
+                            f"Column {var!r} missing after parse: {path_to_file}. Skipping..."
+                        )
+                        continue
 
-                    if self.conf['plot_depth'] is not None:
-                        file_depths = parsed_file['depth'].unique()
-                        min_diff_index = np.argmin(np.abs(file_depths-self.conf['plot_depth']))
+                    if self.conf["plot_depth"] is not None:
+                        file_depths = parsed_file["depth"].unique()
+                        min_diff_index = np.argmin(
+                            np.abs(file_depths - self.conf["plot_depth"])
+                        )
                         closest_depth = file_depths[min_diff_index]
-        
-                        parsed_file = parsed_file.loc[parsed_file['depth']==closest_depth]
+                        parsed_file = parsed_file.loc[
+                            parsed_file["depth"] == closest_depth
+                        ]
                         depth_label = str(closest_depth)
-
                     else:
-                        depth_label = 'depth avg.'
-                    
-                    # Filtering out invalid data
-                    filtered_data = parsed_file.loc[(parsed_file[var] != -999)]
+                        depth_label = "depth avg."
 
-                    sns.lineplot(data=filtered_data, x='Date', y=var, label=f'{run_name}')
-                    
+                    y = pd.to_numeric(parsed_file[var], errors="coerce")
+                    mask_valid = y.notna() & ~np.isclose(
+                        y.astype(float), -999.0, rtol=0.0, atol=0.5
+                    )
+                    filtered_data = parsed_file.loc[mask_valid]
 
-                plt.title(f'Time Series of {var.replace("_", " ").title()}, plot depth: {depth_label}')
-                plt.xlabel('Date')
-                plt.ylabel(var.replace("_", " ").title())
-                plt.legend()
+                    if filtered_data.empty:
+                        print(
+                            f"No valid points for {var} in {path_to_file} at plot depth. Skipping..."
+                        )
+                        continue
 
-                # Save the current plot to the PDF file
-                pdf.savefig()
-                plt.close()
+                    ax.plot(
+                        filtered_data["Date"],
+                        filtered_data[var],
+                        label=f"{run_name}",
+                    )
+                    plotted_any = True
+
+                if plotted_any:
+                    ax.set_title(
+                        f"Time Series of {var.replace('_', ' ').title()}, plot depth: {depth_label}"
+                    )
+                    ax.set_xlabel("Date")
+                    ax.set_ylabel(var.replace("_", " ").title())
+                    ax.legend()
+                    pdf.savefig(fig)
+                else:
+                    print(
+                        f"No data plotted for {var}; omitting page from PDF."
+                    )
+                plt.close(fig)
 
     def run_sensitivity_analysis(self):
         print('running experiment in parallel')

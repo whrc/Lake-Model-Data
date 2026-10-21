@@ -1,4 +1,14 @@
+import re
+
+import numpy as np
 import pandas as pd
+
+# LAKE f2 univariate lines occasionally omit whitespace between depth and value
+# (e.g. "-14.50-1098.1813") or write nodata as "-3.75**********".
+_UNIVARIATE_MERGED_DEPTH_VALUE = re.compile(
+    r"^(-?\d+(?:\.\d+)?)(-?\d+(?:\.\d+)?)$"
+)
+_UNIVARIATE_DEPTH_NODATA = re.compile(r"^(-?\d+(?:\.\d+)?)(\*+)$")
 
 def parse_T_fluxes(filepath):
     '''
@@ -89,8 +99,8 @@ def parse_methane_series(filepath):
                        'total methane production due to young C decomposition, mol/(m**2*s)',
                        'total methane production due to old C decomposition, mol/(m**2*s)', 
                        'methane diffusion flux averaged over the lake bottom, upwards, mol/(m**2*s)',
-                       'methane ebullition flux at the surface, mol/(m**2*s)',
-                       'methane ebullition flux at the surface, mg/(m**2*day)',
+                       'methane ebullition flux averaged over the lake bottom, upwards, mol/(m**2*s)',
+                       'methane ebullition flux averaged over the lake bottom, upwards, mg/(m**2*day)',
                        'methane turbulent flux at the lake surface, upwards, mol/(m**2*s)',
                        'methane turbulent flux at the lake surface, upwards, mg/(m**2*day)',
                        'total methane oxidation in water normalized by  surface area, mg/(m**2*day)',
@@ -150,6 +160,28 @@ def parse_layer_file(filepath):
 
     return layers
 
+def _parse_univariate_data_line(line: str):
+    """Parse one LAKE f2 univariate data row into (time fields, depth, value)."""
+    parts = line.split()
+    if len(parts) < 6:
+        return None
+
+    time_fields = parts[:5]
+    if len(parts) >= 7:
+        return time_fields, parts[5], parts[6]
+
+    merged = parts[5]
+    match = _UNIVARIATE_MERGED_DEPTH_VALUE.match(merged)
+    if match:
+        return time_fields, match.group(1), match.group(2)
+
+    match = _UNIVARIATE_DEPTH_NODATA.match(merged)
+    if match:
+        return time_fields, match.group(1), np.nan
+
+    return None
+
+
 def parse_univariate_file(filepath, variable_name):
     '''
     Read in LAKE model univariate timeseries file in second format '{variable} 1 1f2.dat'. Outputs variable time series to pandas DataFrame.
@@ -170,9 +202,34 @@ def parse_univariate_file(filepath, variable_name):
     Output:
     layers (pd.DataFrame)
     '''
-    
-    file=pd.read_csv(filepath, delimiter=r"\s+", skiprows=7, index_col=None, header=None)
-    file.columns=['year', 'month', 'day', 'hour', 'integration_time', 'depth', variable_name]
-    file['Date'] = pd.to_datetime({'Year': file['year'], 'Month': file['month'], 'Day':file['day']})
+    rows = []
+    with open(filepath, "r", encoding="utf-8", errors="replace") as handle:
+        for _ in range(7):
+            next(handle, None)
+        for line in handle:
+            parsed = _parse_univariate_data_line(line)
+            if parsed is None:
+                continue
+            time_fields, depth, value = parsed
+            rows.append((*time_fields, depth, value))
+
+    if not rows:
+        raise ValueError(f"No data rows parsed from {filepath}")
+
+    file = pd.DataFrame(
+        rows,
+        columns=[
+            "year",
+            "month",
+            "day",
+            "hour",
+            "integration_time",
+            "depth",
+            variable_name,
+        ],
+    )
+    file["Date"] = pd.to_datetime(
+        {"Year": file["year"], "Month": file["month"], "Day": file["day"]}
+    )
 
     return file

@@ -1,0 +1,146 @@
+
+work_dir: '/home/amullen/Lake-Model-Data/multi_processing/results/YKD-upscaling-calib_medium' # where to run model, save outputs
+path_to_model_dir: '/home/amullen/LAKE' # path to LAKE model base directory
+project_name: 'YKD-upscaling-calib' # path to project name that exists within LAKE file structure
+                                        # must have corresponding input .dat files in data/ and meteo/ folders
+                                        # and _setup and _driver files in setup/ folder of 'path_to_model_dir'
+
+n_runs: 30 # number of sensitivity runs
+plot_depth: -0.6 # will plot outputs at depth closest to this value (should be negative) 
+                 #or null to average over depth for summary plots
+
+# modules: which sensitivity analysis modules to run. Currently, 'bgc' and 'inflows_outflows'
+#         run with automatically-generated distributions or manually-defined sets of parameters, 
+#         dependent on configuration. 'morphometry' requires manually-defined morphometries
+
+modules: {
+          'bgc': True,
+          'morphometry': True,
+          'inflows_outflows': True
+          }
+  
+#################################################################################
+############ Configuration for biogeochemical sensitivity analysis. #############
+############         Only applies if modules['bgc'] == True         #############       
+# 
+# bgc_targets: parameters in setup.dat file to perturb
+#
+# bgc_init_values: initial values, only applies if bgc_perturb is a float between 0-1
+#
+# bgc_perturb: Parameter perturbation. Each element along the 0-axis corresponds to a parameter
+#   target in bgc_targets. 
+#   There are three options for the perturbation of parameters:
+#       1) Set a min-max range with a list of floats of length two. e.g. [0.3, 0.9]
+#       2) Perturbation percentage around initial values in bgc_init_values, must be float 0-1
+#       3) Directly set values with list of floats < 2. e.g. [0.3, 0.6, 0.9]
+#
+# bgc_logparams: For each parameter, specifies whether to use a logarithmic normal distribution (1) or not (0)
+
+### YKD burned ch4 ###
+bgc_targets: ['r0methprod', 
+              'VmaxCH4aeroboxid', 
+              #'kc0', 
+              #'mubeta0'
+              ] #params to change
+bgc_init_values: [1.6E-8, 
+                  2.0E-7, 
+                  #5.676894E-7, 
+                  #0.000003
+                   ]
+
+bgc_perturb: [0.1, 
+              0.1, 
+              #[3.47E-9, 6.94E-7], 
+              #[0.000003, 0.00001]
+              ]
+            
+bgc_logparams: [0, 
+                0, 
+                #1, 
+                #0
+               ]
+
+############# End biogeochemical sensitivity analysis configuration #################
+#####################################################################################
+
+#####################################################################################
+############# Configuration for morphometry sensitivity analysis.   #################
+
+# morphometries: dictionary of named morphometries to use in sensitivity analysis
+#   When the 'morphometry' module is set to True, SA will cycle through these morphometries
+#   in a loop until the number of runs is exhausted.
+morphometries: {
+        'medium' : [[0,525136.],
+                    [0.25,500000.],
+                    [0.5,480000.],
+                    [0.75,450000.],
+                    [1.0,420000.],
+                    [1.25,390000.],
+                    [1.5,350000.],
+                    [1.75,300000.],
+                    [2.0,250000.],
+                    [2.5,100000.]]
+            }
+
+############# End morphometry sensitivity analysis configuration #################
+#####################################################################################
+
+#################################################################################
+############ Configuration for inflow/outflow sensitivity analysis. #############
+############   Only applies if modules['inflows_outflows'] == True  #############
+# config variables are set up the same as the biogeochemical sensitivity variables in terms
+# of targets, values, and pertrubation. This module will create inflow/outflow files
+# for a given run with constant values for the inflow/outflow variables for theentire timeseries,
+# which are set based on the initial values and perturbation. For outflows, only width and velocity
+# can be defined, which are set equal to inflows to maintain a steady water level.
+#
+# possible variable names for inflow file:
+# 'width' (m), 'U'(velocity, m/s), 'temp'(C), 'sal'(?), 'Ux'(?), 'Uy'(?), 'DOC'(mol/m3), 
+# 'POCL' (mol/m3), 'DIC' (mol/m3), 'CH4' (mol/m3), 'O2' (mol/m3)
+# There are three options for the perturbation of parameters:
+#       1) Set a min-max range with a list of floats of length two. e.g. [0.3, 0.9]
+#       2) Perturbation percentage around initial values in bgc_init_values, must be float 0-1
+#       3) Directly set values with list of floats < 2. e.g. [0.3, 0.6, 0.9]
+
+inflow_targets: ['width', 
+                 'U', 
+                 #'temp', 
+                 'CH4', 
+                 #'DIC', 
+                 #'DOC', 
+                 #'POC'
+                 ]
+
+inflow_init_values: [817.0, 
+                     4.97685185e-7, 
+                     #280, 
+                     2.9, 
+                     #0.5e-1, 
+                     #0.0001, 
+                     #10
+                     ] # velocity of 4.3 cm/day from Dabrowski et al., 2020: (4.3 * 1.0e-2) / 86400; cm/d * m/cm * day/s
+
+inflow_perturbations: #2023 co2 water temp. perturbations
+                      [[816.9,817], #[2, 3.29],
+                      [4.98e-7, 4.99e-7], #[0.002, 0.003],
+                       #[20,20.1], #[21, 24.8],
+                       0.1,
+                       #[0.015, 0.05], #[0.015, 1.0],
+                       #[1, 3],
+                       #[.00001, .00005]
+                       ]
+
+inflow_logparams: [1, 
+                   1, 
+                   #1, 
+                   0, 
+                   #0, 
+                   #0, 
+                   #0
+                   ]
+
+inflow_years: null #[2023] #null for all years e.g. inflow_years: null
+inflow_months: [5,6,7,8,9] #null for all months e.g. inflow_months: null
+
+############# End inflow/outflow sensitivity analysis configuration #################
+#####################################################################################

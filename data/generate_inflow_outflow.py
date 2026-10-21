@@ -4,19 +4,33 @@ Build LAKE-model tributary inflow / outflow ASCII files from a meteo CSV and a d
 
 - Meteo file: same format as LAKE_NSF/meteo/*.dat (Year, Month, Day, Temp in K, Precip in m/s, ...).
 - Driver file: LAKE driver; initial liquid water depth is read from keyword ``h10`` (m).
-- Inflow temperature follows air temperature (meteo Temp converted to °C).
+- Inflow temperature: daily air temperature (meteo Temp, °C) plus an optional offset (°C).
+  Use ``--inflow-temp-offset-c 2`` for inflow temp = air T + 2 °C each day (default offset 0).
 - Other inflow fields are static scalars (optional arguments).
-- Outflow ``level`` (m): outside the warm season, fixed at ``h10``. Each calendar year, the
-  leaky bucket runs only on the **longest consecutive stretch** with air temperature above a
-  threshold (default 5 °C), starting from ``h10`` again each year.   Modeled depth is capped at
-  ``h10`` (never above initial level), then ``level`` is a 5-day centered rolling mean.
+- Inflow discharge (``U``) is **non-zero only when the leaky bucket is active** (not on
+  rolling cold-lock days at ``h10``), for both tribheat=3 (dynamic level) and tribheat=2
+  (fixed level; ``U`` written as velocity). Temp/tracer columns are still written every day.
+- Outflow ``level`` (m): the leaky bucket runs whenever air temperature has **not** been
+  **strictly below** ``warm_temp_threshold_c`` on **every** day of the last ``cold_lock_days``
+  (default 5) ending that day; otherwise level is fixed at ``h10``. When the model leaves that
+  cold spell (spring), depth **resets** to ``h10`` and the bucket continues. Depth is clamped to
+  ``[min_level_m, h10]`` (never zero when ``min_level_m > 0``), then ``level`` is Gaussian-smoothed
+  (default ~21-day window) for stable LAKE forcing.
   Hamon PET as in leaky_bucket.ipynb.
 
 Use ``--plot`` to write a PNG next to this script (``<meteo_stem>_leaky_bucket_timeseries.png``).
 
-Column order matches gen_in_outflows_file.ipynb (no CSV headers):
-  Inflow:  Date, U, depth, width, temp, sal, Ux, Uy, DOC, POC, DIC, CH4, O2
+Column order (no CSV headers) depends on water-level mode:
+
+- Dynamic level (``use_dynamic_level=True``, tribheat=3 bulk):
+  Inflow:  Date, U(discharge m³/s), depth, width, temp, sal, Ux, Uy, DOC, POC, DIC, CH4, O2
   Outflow: Date, U, depth0, depth, width, level
+
+- Fixed level (``use_dynamic_level=False``, tribheat=2 time-dependent profiles):
+  Inflow:  Date, width, U(velocity m/s), temp, sal, Ux, Uy, DOC, POC, DIC, CH4, O2
+  Outflow: Date, width, U(velocity m/s)
+  Discharge ``inflow_static.u`` (m³/s) is converted to velocity via ``U = Q / (depth * width)``.
+  Velocity is **zero on the same cold-lock days** as tribheat=3 dynamic inflow (aligned timing).
 """
 
 from __future__ import annotations
@@ -24,7 +38,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -162,56 +176,93 @@ def read_latitude_deg(driver_path: Union[str, Path]) -> float:
 # ---------------------------------------------------------------------------
 
 
+def gaussian_smooth_level(
+    level: np.ndarray,
+    *,
+    window: int = 21,
+    sigma: Optional[float] = None,
+    min_level_m: float = 0.0,
+) -> np.ndarray:
+    """
+    Symmetric 1-D Gaussian smooth with edge padding (reflect would change ends; edge repeats
+    endpoints). Produces gentler transitions at abrupt step changes (e.g. cold-lock to h10)
+    than a short flat rolling mean. ``window`` is forced odd and >= 3 when > 1.
+    """
+    y = np.asarray(level, dtype=float)
+    n = y.size
+    if n == 0:
+        return y
+    w = int(window)
+    if w <= 1:
+        return y.copy()
+    if w % 2 == 0:
+        w += 1
+    half = w // 2
+    sig = float(sigma) if sigma is not None else w / 4.0
+    if sig <= 0.0:
+        raise ValueError("sigma must be positive")
+    x = np.arange(-half, half + 1, dtype=float)
+    kern = np.exp(-0.5 * (x / sig) ** 2)
+    kern /= kern.sum()
+    padded = np.pad(y, (half, half), mode="edge")
+    out = np.convolve(padded, kern, mode="valid")
+    assert out.shape == y.shape
+    floor = float(min_level_m)
+    return np.maximum(out, floor)
+
+
 def pond_water_balance(
     params: Tuple[float, float, float],
     precip_m: np.ndarray,
     pet_m: np.ndarray,
     initial_depth_m: float,
+    *,
+    min_level_m: float = 0.0,
 ) -> np.ndarray:
     """
     Daily depth (m). params = (catchment_runoff_ratio, seepage_m_day, et_scale).
     inflow = precip * (1 + c_ratio); outflow = seepage + PET * et_scale.
-    Depth is clamped to [0, initial_depth_m] each day (cannot exceed initial level).
+    Depth is clamped to [min_level_m, initial_depth_m] each day (cannot exceed initial level).
     """
     c_ratio, seepage_m_day, et_scale = params
     h_max = float(initial_depth_m)
+    h_min = float(min_level_m)
     depths = np.zeros(len(precip_m), dtype=float)
     current = h_max
     for t in range(len(precip_m)):
         inflow = precip_m[t] * (1.0 + c_ratio)
         outflow = seepage_m_day + pet_m[t] * et_scale
-        current = max(0.0, min(h_max, current + inflow - outflow))
+        current = max(h_min, min(h_max, current + inflow - outflow))
         depths[t] = current
     return depths
 
 
-def longest_consecutive_run_indices(mask: np.ndarray) -> Optional[Tuple[int, int]]:
+def rolling_cold_lock_mask(
+    temp_c: np.ndarray,
+    *,
+    warm_temp_threshold_c: float = 5.0,
+    cold_lock_days: int = 5,
+) -> np.ndarray:
     """
-    Return inclusive (start, end) row indices for the longest contiguous run of True values.
-
-    If ``mask`` is empty or has no True values, return None. On ties, the earliest run wins.
+    True on day *i* when **each** of the last ``cold_lock_days`` days (inclusive) is strictly
+    below ``warm_temp_threshold_c``. The first ``cold_lock_days - 1`` indices are always False
+    (full window required). Matches ``level_from_rolling_cold_leaky_bucket`` logic.
     """
-    mask = np.asarray(mask, dtype=bool)
-    n = mask.size
-    best: Optional[Tuple[int, int]] = None
-    best_len = 0
-    i = 0
-    while i < n:
-        if not mask[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and mask[j]:
-            j += 1
-        length = j - i
-        if length > best_len:
-            best_len = length
-            best = (i, j - 1)
-        i = j
-    return best
+    if cold_lock_days < 1:
+        raise ValueError("cold_lock_days must be >= 1")
+
+    temp_c = np.asarray(temp_c, dtype=float)
+    n = len(temp_c)
+    thr = float(warm_temp_threshold_c)
+    w = int(cold_lock_days)
+
+    cold_lock = np.zeros(n, dtype=bool)
+    for i in range(w - 1, n):
+        cold_lock[i] = bool(np.all(temp_c[i - w + 1 : i + 1] < thr))
+    return cold_lock
 
 
-def level_from_seasonal_leaky_bucket(
+def level_from_rolling_cold_leaky_bucket(
     meteo_df: pd.DataFrame,
     precip_m: np.ndarray,
     pet_m: np.ndarray,
@@ -219,39 +270,52 @@ def level_from_seasonal_leaky_bucket(
     initial_depth_m: float,
     *,
     warm_temp_threshold_c: float = 5.0,
+    cold_lock_days: int = 5,
+    min_level_m: float = 0.0,
 ) -> np.ndarray:
     """
-    Per calendar year: find the longest consecutive period with Temp > ``warm_temp_threshold_c``,
-    run ``pond_water_balance`` on that slice only (starting from ``initial_depth_m``). All other
-    days use ``initial_depth_m``.
+    Leaky bucket applies on day *i* unless **each** of the last ``cold_lock_days`` days
+    (indices ``i - cold_lock_days + 1`` … ``i``, inclusive) has air temp **strictly below**
+    ``warm_temp_threshold_c``. Those "cold-locked" days hold ``initial_depth_m``.
+    The first ``cold_lock_days - 1`` days are never cold-locked (full window required).
+    On the first day **after** a cold-lock spell, depth resets to ``initial_depth_m`` (spring).
+    Dynamic depths are clamped to ``[min_level_m, initial_depth_m]`` (never below ``min_level_m``).
     """
+    if cold_lock_days < 1:
+        raise ValueError("cold_lock_days must be >= 1")
+
     n = len(meteo_df)
-    level_m = np.full(n, float(initial_depth_m), dtype=float)
-    dates = pd.to_datetime(meteo_df["Date"])
-    years: List[int] = sorted(dates.dt.year.unique().tolist())
     temp = meteo_df["Temp"].to_numpy(dtype=float)
     precip_m = np.asarray(precip_m, dtype=float)
     pet_m = np.asarray(pet_m, dtype=float)
 
-    for year in years:
-        ymask = (dates.dt.year == year).to_numpy()
-        idx = np.flatnonzero(ymask)
-        if idx.size == 0:
-            continue
-        warm = temp[idx] > float(warm_temp_threshold_c)
-        run = longest_consecutive_run_indices(warm)
-        if run is None:
-            continue
-        a, b = run
-        g0, g1 = idx[a], idx[b]
-        sl = slice(g0, g1 + 1)
-        depths = pond_water_balance(
-            leaky_params,
-            precip_m[sl],
-            pet_m[sl],
-            initial_depth_m,
-        )
-        level_m[sl] = depths
+    cold_lock = rolling_cold_lock_mask(
+        temp,
+        warm_temp_threshold_c=warm_temp_threshold_c,
+        cold_lock_days=cold_lock_days,
+    )
+
+    c_ratio, seepage_m_day, et_scale = leaky_params
+    h_max = float(initial_depth_m)
+    h_min = float(min_level_m)
+    level_m = np.zeros(n, dtype=float)
+    current = h_max
+    prev_lock = False
+
+    for i in range(n):
+        if cold_lock[i]:
+            level_m[i] = h_max
+            current = h_max
+            prev_lock = True
+        else:
+            if prev_lock:
+                current = h_max
+            prev_lock = False
+            inflow = precip_m[i] * (1.0 + c_ratio)
+            outflow = seepage_m_day + pet_m[i] * et_scale
+            current = max(h_min, min(h_max, current + inflow - outflow))
+            level_m[i] = current
+
     return level_m
 
 
@@ -316,7 +380,9 @@ class InflowStatic:
 
 @dataclass
 class OutflowStatic:
-    depth0: float = 0.01
+    # LAKE trib.f90 maps depth0/depth to water-column half-levels; use 0 (surface) not a few cm,
+    # or grid rounding can collapse the outlet thickness and blow up U_tribout.
+    depth0: float = 0.0
     depth: float = 2.5
 
 
@@ -327,6 +393,43 @@ DEFAULT_LEAKY_PARAMS: Tuple[float, float, float] = (
     1.8491948678905278e-07 #2.4629676560539345e-08,
 )
 
+# Default floor for outflow ``level`` when LAKE ``deadvol`` is 0 (m).
+DEFAULT_MIN_LEVEL_M: float = 0.01
+# LAKE ``missing_value`` (``driving_params_mod.f90``): outflow ``level`` at this value disables
+# level-tracking outflow under tribheat=3 (``trib.f90``).
+LAKE_MISSING_VALUE = -999.0
+
+
+def resolve_min_level_m(
+    min_level_m: Optional[float],
+    initial_depth_m: float,
+) -> float:
+    """Minimum leaky-bucket water level (m); must be in (0, initial_depth_m]."""
+    h_max = float(initial_depth_m)
+    if h_max <= 0.0:
+        raise ValueError("initial_depth_m (driver h10) must be > 0")
+    h_min = float(DEFAULT_MIN_LEVEL_M if min_level_m is None else min_level_m)
+    if h_min <= 0.0:
+        raise ValueError("min_level_m must be > 0")
+    if h_min > h_max:
+        raise ValueError(f"min_level_m ({h_min}) must be <= initial_depth_m / h10 ({h_max})")
+    return h_min
+
+
+def inflow_temperature_c(
+    air_temp_c: np.ndarray,
+    inflow_temp_offset_c: Optional[float] = None,
+) -> np.ndarray:
+    """Return inflow temperature (°C) = air temperature + offset.
+
+    ``inflow_temp_offset_c`` is a delta added to each day's air temperature.
+    Values ``None`` or ``-9999`` mean zero offset (inflow temp equals air temp).
+    """
+    air = np.asarray(air_temp_c, dtype=float)
+    if inflow_temp_offset_c is None or inflow_temp_offset_c == -9999:
+        return air.copy()
+    return air + float(inflow_temp_offset_c)
+
 
 def build_inflow_outflow_dataframes(
     meteo_df: pd.DataFrame,
@@ -335,72 +438,152 @@ def build_inflow_outflow_dataframes(
     latitude_deg: float,
     leaky_params: Tuple[float, float, float] = DEFAULT_LEAKY_PARAMS,
     warm_temp_threshold_c: float = 5.0,
+    cold_lock_days: int = 5,
+    level_smooth_window: int = 21,
+    level_smooth_sigma: Optional[float] = None,
+    min_level_m: Optional[float] = None,
     inflow_static: Optional[InflowStatic] = None,
     outflow_static: Optional[OutflowStatic] = None,
+    inflow_temp_offset_c: Optional[float] = None,
+    static_inflow_temp_c: Optional[float] = None,
+    use_dynamic_level: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Return (inflows_df, outflows_df) ready to write without headers.
 
     ``meteo_df`` must contain columns Date, Temp (°C), Precip (m/day).
 
-    Leaky-bucket ``level`` uses the longest consecutive warm period per year
-    (Temp > ``warm_temp_threshold_c``); other days hold ``initial_depth_m``.
-    ``level`` is then smoothed with a centered 5-day rolling mean.
+    Inflow ``temp`` is ``meteo_df["Temp"] + inflow_temp_offset_c`` (°C). Offset 0 or omitted
+    uses air temperature only. ``static_inflow_temp_c`` is a deprecated alias for the offset.
+
+    When ``use_dynamic_level`` is True (default), write **tribheat=3** bulk files: inflow
+    ``U`` is discharge (m³/s) set to ``inflow_static.u`` only when the leaky bucket drives
+    water level (**not** cold-locked at ``initial_depth_m``); otherwise ``U`` is 0. Outflow
+    ``level`` follows the leaky bucket (see below).
+
+    When ``use_dynamic_level`` is False, write **tribheat=2** time-dependent profile files
+    (no outflow ``level`` column). ``inflow_static.u`` (m³/s) is converted to velocity
+    ``U = Q / (depth * width)`` on inflow/outflow rows. **Inflow timing matches dynamic runs:**
+    velocity is zero on rolling cold-lock days (same mask as tribheat=3 discharge gating).
+
+    Dynamic leaky-bucket ``level`` applies only if ``use_dynamic_level`` is True: unless the last
+    ``cold_lock_days`` are all strictly below ``warm_temp_threshold_c``; then ``initial_depth_m``.
+    Resets to ``initial_depth_m`` when leaving a cold-lock spell. Depths are floored at
+    ``min_level_m`` (default 0.01 m if unset). ``level`` is then Gaussian-smoothed
+    (``level_smooth_window`` / optional ``level_smooth_sigma``); set ``level_smooth_window`` to 1
+    to disable.
     """
     inflow_static = inflow_static or InflowStatic()
     outflow_static = outflow_static or OutflowStatic()
+    h_min = resolve_min_level_m(min_level_m, initial_depth_m)
 
     meteo_df = meteo_df.sort_values("Date").reset_index(drop=True)
     n = len(meteo_df)
 
-    pet_m = calculate_daily_pet_m(
-        meteo_df["Temp"].to_numpy(),
-        meteo_df["Date"],
-        latitude_deg,
-    )
-    precip_m = meteo_df["Precip"].to_numpy(dtype=float)
-    level_m = level_from_seasonal_leaky_bucket(
-        meteo_df,
-        precip_m,
-        pet_m,
-        leaky_params,
-        initial_depth_m,
-        warm_temp_threshold_c=warm_temp_threshold_c,
-    )
-
     date_str = meteo_df["Date"].dt.strftime("%Y%m%d")
+    temp_offset = (
+        inflow_temp_offset_c
+        if inflow_temp_offset_c is not None
+        else static_inflow_temp_c
+    )
+    inflow_temp = inflow_temperature_c(meteo_df["Temp"].to_numpy(), temp_offset)
 
-    inflows = pd.DataFrame(
-        {
-            "Date": date_str,
-            "U": inflow_static.u,
-            "depth": inflow_static.depth,
-            "width": inflow_static.width,
-            "temp": meteo_df["Temp"].astype(float),
-            "sal": inflow_static.sal,
-            "Ux": inflow_static.ux,
-            "Uy": inflow_static.uy,
-            "DOC": inflow_static.doc,
-            "POC": inflow_static.poc,
-            "DIC": inflow_static.dic,
-            "CH4": inflow_static.ch4,
-            "O2": inflow_static.o2,
-        }
+    cold_lock = rolling_cold_lock_mask(
+        meteo_df["Temp"].to_numpy(dtype=float),
+        warm_temp_threshold_c=warm_temp_threshold_c,
+        cold_lock_days=cold_lock_days,
     )
 
-    outflows = pd.DataFrame(
-        {
-            "Date": date_str,
-            "U": inflow_static.u,
-            "depth0": outflow_static.depth0,
-            "depth": outflow_static.depth,
-            "width": inflow_static.width,
-            "level": level_m,
-        }
-    )
-    outflows["level"] = outflows["level"].rolling(
-        window=5, min_periods=1, center=True
-    ).mean()
+    if use_dynamic_level:
+        pet_m = calculate_daily_pet_m(
+            meteo_df["Temp"].to_numpy(),
+            meteo_df["Date"],
+            latitude_deg,
+        )
+        precip_m = meteo_df["Precip"].to_numpy(dtype=float)
+        level_m = level_from_rolling_cold_leaky_bucket(
+            meteo_df,
+            precip_m,
+            pet_m,
+            leaky_params,
+            initial_depth_m,
+            warm_temp_threshold_c=warm_temp_threshold_c,
+            cold_lock_days=cold_lock_days,
+            min_level_m=h_min,
+        )
+        u_discharge = np.where(cold_lock, 0.0, float(inflow_static.u))
+
+        inflows = pd.DataFrame(
+            {
+                "Date": date_str,
+                "U": u_discharge,
+                "depth": inflow_static.depth,
+                "width": inflow_static.width,
+                "temp": inflow_temp,
+                "sal": inflow_static.sal,
+                "Ux": inflow_static.ux,
+                "Uy": inflow_static.uy,
+                "DOC": inflow_static.doc,
+                "POC": inflow_static.poc,
+                "DIC": inflow_static.dic,
+                "CH4": inflow_static.ch4,
+                "O2": inflow_static.o2,
+            }
+        )
+
+        outflow_level = level_m
+        if level_smooth_window > 1:
+            outflow_level = gaussian_smooth_level(
+                np.asarray(outflow_level, dtype=float),
+                window=level_smooth_window,
+                sigma=level_smooth_sigma,
+                min_level_m=h_min,
+            )
+        else:
+            outflow_level = np.clip(outflow_level, h_min, None)
+
+        outflows = pd.DataFrame(
+            {
+                "Date": date_str,
+                "U": u_discharge,
+                "depth0": outflow_static.depth0,
+                "depth": outflow_static.depth,
+                "width": inflow_static.width,
+                "level": outflow_level,
+            }
+        )
+    else:
+        # tribheat=2: U is velocity (m/s). Same cold-lock gating as tribheat=3 discharge.
+        q = float(inflow_static.u)
+        depth = float(inflow_static.depth)
+        width = float(inflow_static.width)
+        cross_section = depth * width
+        u_vel = (q / cross_section) if cross_section > 0.0 else 0.0
+        u_daily = np.where(cold_lock, 0.0, u_vel)
+
+        inflows = pd.DataFrame(
+            {
+                "Date": date_str,
+                "width": width,
+                "U": u_daily,
+                "temp": inflow_temp,
+                "sal": inflow_static.sal,
+                "Ux": inflow_static.ux,
+                "Uy": inflow_static.uy,
+                "DOC": inflow_static.doc,
+                "POC": inflow_static.poc,
+                "DIC": inflow_static.dic,
+                "CH4": inflow_static.ch4,
+                "O2": inflow_static.o2,
+            }
+        )
+        outflows = pd.DataFrame(
+            {
+                "Date": date_str,
+                "width": width,
+                "U": u_daily,
+            }
+        )
 
     # Match notebook: fill NaN with -999 for inflow tracers (temp is always set)
     inflows = inflows.fillna(-999.0)
@@ -418,9 +601,16 @@ def generate_inflow_outflow(
     latitude_deg: Optional[float] = None,
     leaky_params: Tuple[float, float, float] = DEFAULT_LEAKY_PARAMS,
     warm_temp_threshold_c: float = 5.0,
+    cold_lock_days: int = 5,
+    level_smooth_window: int = 21,
+    level_smooth_sigma: Optional[float] = None,
+    min_level_m: Optional[float] = None,
     inflow_static: Optional[InflowStatic] = None,
     outflow_static: Optional[OutflowStatic] = None,
+    inflow_temp_offset_c: Optional[float] = None,
+    static_inflow_temp_c: Optional[float] = None,
     show_plots: bool = False,
+    use_dynamic_level: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Main API: read meteo + driver, write inflow/outflow files.
@@ -428,11 +618,19 @@ def generate_inflow_outflow(
     If ``latitude_deg`` is None, ``phi`` is read from the driver file.
     Initial depth is ``h10`` from the driver.
 
+    Inflow temperature (°C) is daily air temperature plus ``inflow_temp_offset_c`` (default 0).
+    ``static_inflow_temp_c`` is a deprecated alias for the offset.
+
+    Inflow ``U`` is non-zero only on days when the leaky bucket applies (zero on rolling
+    cold-lock days at fixed ``h10``), for both dynamic (tribheat=3 discharge) and fixed-level
+    (tribheat=2 velocity) files. Fixed level has no outflow ``level`` column.
+
     If ``show_plots`` is True, saves a leaky-bucket timeseries PNG next to this script
     (same directory as ``generate_inflow_outflow.py``) and prints its path.
 
-    ``warm_temp_threshold_c`` (default 5): per-year longest consecutive days with Temp above
-    this value get the leaky bucket; all other days use ``h10``.
+    See ``level_from_rolling_cold_leaky_bucket`` for ``warm_temp_threshold_c`` and
+    ``cold_lock_days``. Outflow ``level`` is Gaussian-smoothed after the bucket unless
+    ``level_smooth_window`` is 1; see ``build_inflow_outflow_dataframes`` for ``level_smooth_sigma``.
     """
     meteo_df = load_meteo_dataframe(meteo_path)
     h0 = read_initial_lake_depth_m(driver_path)
@@ -444,8 +642,15 @@ def generate_inflow_outflow(
         latitude_deg=lat,
         leaky_params=leaky_params,
         warm_temp_threshold_c=warm_temp_threshold_c,
+        cold_lock_days=cold_lock_days,
+        level_smooth_window=level_smooth_window,
+        level_smooth_sigma=level_smooth_sigma,
+        min_level_m=min_level_m,
         inflow_static=inflow_static,
         outflow_static=outflow_static,
+        inflow_temp_offset_c=inflow_temp_offset_c,
+        static_inflow_temp_c=static_inflow_temp_c,
+        use_dynamic_level=use_dynamic_level,
     )
 
     inflow_out_path = Path(inflow_out_path)
@@ -484,8 +689,8 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description=(
             "Generate LAKE inflow/outflow files from meteo + driver. "
-            "Outflow level = h10 outside each year's longest warm spell (see --warm-threshold); "
-            "leaky bucket on that spell only, reset to h10 each year."
+            "Outflow level = h10 when the last N days are all colder than --warm-threshold; "
+            "otherwise leaky bucket; spring reset to h10 after such a cold spell (see --cold-lock-days)."
         )
     )
     p.add_argument("meteo", type=Path, help="Meteo CSV (e.g. Situkuyuk.dat)")
@@ -513,8 +718,48 @@ def main() -> None:
         default=5.0,
         metavar="C",
         help=(
-            "Leaky bucket runs only on each year's longest consecutive period with "
-            "air temp (°C) above this value; other days use h10 (default: 5)"
+            "Cold lock when air temp (°C) is strictly below this value on each of the last "
+            "N days (--cold-lock-days); otherwise leaky bucket applies (default: 5)"
+        ),
+    )
+    p.add_argument(
+        "--cold-lock-days",
+        type=int,
+        default=5,
+        metavar="N",
+        help=(
+            "Number of consecutive ending days that must all be strictly below --warm-threshold "
+            "to fix level at h10; leaving that spell resets depth to h10 (default: 5)"
+        ),
+    )
+    p.add_argument(
+        "--level-smooth-window",
+        type=int,
+        default=21,
+        metavar="DAYS",
+        help=(
+            "Gaussian smoothing window for outflow level in days (odd length; even values bump "
+            "up by 1). Use 1 to disable smoothing (default: 21)"
+        ),
+    )
+    p.add_argument(
+        "--level-smooth-sigma",
+        type=float,
+        default=None,
+        metavar="SIGMA",
+        help=(
+            "Gaussian kernel sigma in days; default is window/4 when omitted (broader kernel = "
+            "smoother transitions at cold-spell boundaries)"
+        ),
+    )
+    p.add_argument(
+        "--min-level-m",
+        type=float,
+        default=0.5,
+        metavar="M",
+        help=(
+            "Minimum outflow water level (m); leaky bucket never goes below this "
+            f"(default {DEFAULT_MIN_LEVEL_M} if omitted). Must be > 0 and <= driver h10."
         ),
     )
     p.add_argument("--width", type=float, default=InflowStatic.width)
@@ -528,6 +773,26 @@ def main() -> None:
     p.add_argument("--dic", type=float, default=InflowStatic.dic)
     p.add_argument("--ch4", type=float, default=InflowStatic.ch4)
     p.add_argument("--o2", type=float, default=InflowStatic.o2)
+    p.add_argument(
+        "--inflow-temp-offset-c",
+        "--static-inflow-temp-c",
+        type=float,
+        default=None,
+        dest="inflow_temp_offset_c",
+        metavar="DELTA_C",
+        help=(
+            "Offset added to daily air temperature for inflow temp (°C), e.g. 2 → air T + 2. "
+            "Default 0 (inflow temp equals meteo air temperature)."
+        ),
+    )
+    p.add_argument(
+        "--fixed-level",
+        action="store_true",
+        help=(
+            "Write tribheat=2 time-dependent profile files (no leaky-bucket / level tracking). "
+            "Discharge --u is converted to velocity via depth*width."
+        ),
+    )
     p.add_argument("--depth0", type=float, default=OutflowStatic.depth0)
     p.add_argument("--outflow-depth", type=float, default=OutflowStatic.depth)
     p.add_argument(
@@ -540,6 +805,10 @@ def main() -> None:
     )
 
     args = p.parse_args()
+    if args.cold_lock_days < 1:
+        p.error("--cold-lock-days must be >= 1")
+    if args.level_smooth_window < 1:
+        p.error("--level-smooth-window must be >= 1")
     leaky = args.leaky_params if args.leaky_params is not None else DEFAULT_LEAKY_PARAMS
 
     istatic = InflowStatic(
@@ -565,9 +834,15 @@ def main() -> None:
         latitude_deg=args.lat,
         leaky_params=leaky,
         warm_temp_threshold_c=args.warm_threshold,
+        cold_lock_days=args.cold_lock_days,
+        level_smooth_window=args.level_smooth_window,
+        level_smooth_sigma=args.level_smooth_sigma,
+        min_level_m=args.min_level_m,
         inflow_static=istatic,
         outflow_static=ostatic,
+        inflow_temp_offset_c=args.inflow_temp_offset_c,
         show_plots=args.plot,
+        use_dynamic_level=not args.fixed_level,
     )
     print(f"Wrote {args.inflow_out} and {args.outflow_out}")
 
@@ -577,28 +852,63 @@ if __name__ == "__main__":
 
 """
 examples
+Dabrowski measured groundwater temperatures: 3.7 – 16.8 C; mean: 9.9C +-2.0. 
+Stream inlet temperature was 8.5C compared with average lake temperature of 17.9C +-0.3
+
+This is 0.012 - 0.043 m3 m-2 d-1
+
+SRBP wetted bed surface = 3656 m2
+
+discharge (m3/s) = (flow rate (m3 m-2 d-1) * wetted bed surface (m2)) / 86400 (s/d)
+discharge_min = (0.012 * 3656) / 86400 = 0.0005
+discharge_max = (0.043 * 3656) / 86400 = 0.0018
+
+u is discharge (m3/s)
 
 python generate_inflow_outflow.py \
-  /home/amullen/LAKE_NSF/meteo/Situkuyuk.dat \
-  /home/amullen/LAKE_NSF/setup/Situkuyuk_driver.dat \
-  Situkuyuk_inflows.dat Situkuyuk_outflows.dat \
-  --plot
-
-
-python generate_inflow_outflow.py \
-  /home/amullen/LAKE_NSF/meteo/Situkuyuk.dat \
-  /home/amullen/LAKE_NSF/setup/Situkuyuk_driver.dat \
-  Situkuyuk_inflows.dat Situkuyuk_outflows.dat \
-  --width 1.0 \
-  --u 0.1 \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-1year-dyn.dat \
+  /home/amullen/LAKE_NSF/setup/STK-245-CM2-1year-dyn_driver.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-1year-dyn_inflows_uh_ta_inflows.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-1year-dyn_outflows_uh_ta_outflow.dat \
+  --width 40.0 \
+  --u 0.0018 \
+  --inflow-depth 1.7 \
+  --outflow-depth 1.7 \
   --plot
 
 python generate_inflow_outflow.py \
-  /home/amullen/LAKE_NSF/meteo/Situkuyuk.dat \
-  /home/amullen/LAKE_NSF/setup/Situkuyuk_driver.dat \
-  /home/amullen/LAKE_NSF/meteo/Situkuyuk_dynamic_inflows.dat \
-  /home/amullen/LAKE_NSF/meteo/Situkuyuk_dynamic_outflows.dat \
-  --width 1.0 \
-  --u 0.1 \
-  --plot
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full.dat \
+  /home/amullen/LAKE_NSF/setup/STK-245-CM2-full_driver.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full_inflows.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full_outflows.dat \
+  --width 40.0 \
+  --u 0.0018 \
+  --inflow-depth 0.5 \
+  --outflow-depth 1.7 \
+  --plot \
+  --inflow-temp-offset-c 0.0
+
+python generate_inflow_outflow.py \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full-tplus2.dat \
+  /home/amullen/LAKE_NSF/setup/STK-245-CM2-full-tplus2_driver.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full-tplus2_inflows.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-245-CM2-full-tplus2_outflows.dat \
+  --width 40.0 \
+  --u 0.0018 \
+  --inflow-depth 0.5 \
+  --outflow-depth 1.7 \
+  --plot \
+  --inflow-temp-offset-c 2.0
+
+python generate_inflow_outflow.py \
+  /home/amullen/LAKE_NSF/meteo/STK-585-CM2-full.dat \
+  /home/amullen/LAKE_NSF/setup/STK-585-CM2-full_driver.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-585-CM2-full_inflows.dat \
+  /home/amullen/LAKE_NSF/meteo/STK-585-CM2-full_outflows.dat \
+  --width 40.0 \
+  --u 0.0018 \
+  --inflow-depth 0.5 \
+  --outflow-depth 1.7 \
+  --plot \
+  --inflow-temp-offset-c 0.0
 """
