@@ -29,6 +29,11 @@ if str(_GIF_DIR) not in sys.path:
     sys.path.insert(0, str(_GIF_DIR))
 import generate_inflow_outflow as _gif  # noqa: E402
 
+_LBV2_DIR = _GIF_DIR
+if str(_LBV2_DIR) not in sys.path:
+    sys.path.insert(0, str(_LBV2_DIR))
+import generate_inflows_outflows_leakybucket_v2 as _lbv2  # noqa: E402
+
 
 # Map YAML inflow SA target names → InflowStatic field (temp → inflow_temp_offset_c)
 _INFLOW_TARGET_ATTR = {
@@ -163,7 +168,11 @@ def _gif_options_from_conf(conf: dict) -> dict:
         kw["latitude_deg"] = float(raw["lat"])
     lp = raw.get("leaky_params")
     if lp is not None:
-        kw["leaky_params"] = tuple(float(lp[i]) for i in range(3))
+        kw["leaky_params"] = tuple(float(x) for x in lp)
+    if conf.get("use_leaky_bucket_v2") and conf.get("leaky_bucket_pond"):
+        from leaky_bucket_params import resolve_leaky_params
+
+        kw["leaky_params"] = resolve_leaky_params(pond=conf["leaky_bucket_pond"])
     if raw.get("warm_temp_threshold_c") is not None:
         kw["warm_temp_threshold_c"] = float(raw["warm_temp_threshold_c"])
     if raw.get("cold_lock_days") is not None:
@@ -349,7 +358,8 @@ class SensitivityAnalysis():
 
         self.n_runs = self.conf['n_runs']
         self.run_names = []
-        self.run_dirs=[]
+        self.run_dirs = []
+        self.run_skip = [False] * self.n_runs
 
         for i in range(self.n_runs):
             run_name=f"{self.project_name}-{i}"
@@ -623,7 +633,6 @@ class SensitivityAnalysis():
             if dk not in opts and self.conf.get(ck) is not None:
                 opts[dk] = self.conf[ck]
 
-        istatic = _gif.InflowStatic()
         for yaml_key, attr in (
             ("inflow_depth", "depth"),
             ("sal", "sal"),
@@ -640,7 +649,11 @@ class SensitivityAnalysis():
             if yaml_key in opts:
                 setattr(istatic, attr, float(opts[yaml_key]))
 
-        ostatic = _gif.OutflowStatic()
+        istatic, ostatic = _lbv2.leaky_statics_from_driver(
+            driver_file,
+            inflow_depth=float(opts["inflow_depth"]) if "inflow_depth" in opts else None,
+            width=float(opts["width"]) if "width" in opts else None,
+        )
         if "depth0" in opts:
             ostatic.depth0 = float(opts["depth0"])
         if "outflow_depth" in opts:
@@ -680,16 +693,47 @@ class SensitivityAnalysis():
             inflow_basename = None
             outflow_basename = None
         else:
-            inflows_df, outflows_df = _gif.generate_inflow_outflow(
-                path_to_meteo_file,
-                driver_file,
-                inflows_path,
-                outflows_path,
-                inflow_static=istatic,
-                outflow_static=ostatic,
-                inflow_temp_offset_c=inflow_temp_offset_c,
-                **gif_kw,
-            )
+            if self.conf.get("use_leaky_bucket_v2"):
+                trib_stem = self.conf.get("trib_meteo_stem")
+                if trib_stem:
+                    inflow_basename = f"{trib_stem}_leaky_inflows.dat"
+                    outflow_basename = f"{trib_stem}_leaky_outflows.dat"
+                    inflows_path = str(meteo_dir / inflow_basename)
+                    outflows_path = str(meteo_dir / outflow_basename)
+                leaky = gif_kw.get("leaky_params") or _lbv2.DEFAULT_LEAKY_PARAMS_V2
+                inflows_df, outflows_df = _lbv2.generate_inflow_outflow(
+                    path_to_meteo_file,
+                    driver_file,
+                    inflows_path,
+                    outflows_path,
+                    leaky_params=leaky,
+                    inflow_static=istatic,
+                    outflow_static=ostatic,
+                    inflow_temp_offset_c=inflow_temp_offset_c,
+                    warm_temp_threshold_c=gif_kw.get(
+                        "warm_temp_threshold_c", _lbv2.DEFAULT_WARM_TEMP_THRESHOLD_C
+                    ),
+                    cold_lock_days=gif_kw.get(
+                        "cold_lock_days", _lbv2.DEFAULT_COLD_LOCK_DAYS
+                    ),
+                    level_smooth_window=gif_kw.get(
+                        "level_smooth_window", _lbv2.DEFAULT_LEVEL_SMOOTH_WINDOW
+                    ),
+                    level_smooth_sigma=gif_kw.get("level_smooth_sigma"),
+                    min_level_m=gif_kw.get("min_level_m"),
+                    use_dynamic_level=use_dynamic_level,
+                )
+            else:
+                inflows_df, outflows_df = _gif.generate_inflow_outflow(
+                    path_to_meteo_file,
+                    driver_file,
+                    inflows_path,
+                    outflows_path,
+                    inflow_static=istatic,
+                    outflow_static=ostatic,
+                    inflow_temp_offset_c=inflow_temp_offset_c,
+                    **gif_kw,
+                )
             _inflow_df_ux_uy_missing_to_zero(inflows_df)
 
             dt = pd.to_datetime(inflows_df["Date"].astype(str), format="%Y%m%d")
@@ -830,23 +874,59 @@ class SensitivityAnalysis():
         """Using multiprocessing pool runs all of the processes in parallel, 
         which in turn uses self.run_model to run each process"""
 
-        processes = []
-        for run_name, run_dir in zip(self.run_names, self.run_dirs):
-            process = multiprocessing.Process(target=self.run_lake, args=(run_name, run_dir))
-            processes.append(process)
+        max_parallel = self.conf.get("max_parallel_runs")
+        if max_parallel is not None:
+            max_parallel = int(max_parallel)
+            if max_parallel < 1:
+                raise ValueError("max_parallel_runs must be >= 1")
 
-        for process in processes:
-            process.start()
+        failed = []
+        if max_parallel:
+            for start in range(0, len(self.run_dirs), max_parallel):
+                chunk = [
+                    (rn, rd, idx)
+                    for idx, (rn, rd) in enumerate(
+                        zip(self.run_names[start : start + max_parallel], self.run_dirs[start : start + max_parallel]),
+                        start=start,
+                    )
+                    if not self.run_skip[idx]
+                ]
+                if not chunk:
+                    continue
+                processes = [
+                    multiprocessing.Process(target=self.run_lake, args=(rn, rd))
+                    for rn, rd, _ in chunk
+                ]
+                for process in processes:
+                    process.start()
+                for process in processes:
+                    process.join()
+                for i, process in enumerate(processes):
+                    if process.exitcode != 0:
+                        failed.append((chunk[i][0], process.exitcode))
+        else:
+            processes = []
+            for i, (run_name, run_dir) in enumerate(zip(self.run_names, self.run_dirs)):
+                if self.run_skip[i]:
+                    continue
+                process = multiprocessing.Process(
+                    target=self.run_lake, args=(run_name, run_dir)
+                )
+                processes.append(process)
+            for process in processes:
+                process.start()
+            for process in processes:
+                process.join()
+            failed = [
+                (self.run_names[i], processes[i].exitcode)
+                for i in range(len(processes))
+                if processes[i].exitcode != 0
+            ]
 
-        for process in processes:
-            process.join()
-
-        failed = [(i, processes[i]) for i in range(len(processes)) if processes[i].exitcode != 0]
         if failed:
-            names = [(self.run_names[i], proc.exitcode) for i, proc in failed]
             raise RuntimeError(
                 "One or more model runs exited with a non-zero code: "
-                + ", ".join(f"{name} (exit={code})" for name, code in names)
+                + ", ".join(f"{name} (exit={code})" for name, code in failed)
             )
         print("All experiments ran successfully.")
 
@@ -981,8 +1061,21 @@ class SensitivityAnalysis():
         
         sample_matrix.to_csv(os.path.join(self.work_dir, 'sample_matrix.csv'), index=False)
 
+        skip_paths = self.conf.get("skip_lake_if_file_exists") or []
+
         #generate working directories
         for i, (run_name, run_dir) in enumerate(zip(self.run_names, self.run_dirs)):
+
+            if (
+                i < len(skip_paths)
+                and skip_paths[i]
+                and os.path.isfile(skip_paths[i])
+            ):
+                self.run_skip[i] = True
+                print(
+                    f"Skipping {run_name}: archived output exists ({skip_paths[i]})"
+                )
+                continue
 
             setup_file = os.path.join(run_dir, 'setup', f'{run_name}_setup.dat')
             driver_file = os.path.join(run_dir, 'setup', f'{run_name}_driver.dat')
@@ -1034,17 +1127,21 @@ class SensitivityAnalysis():
             return
 
     def consolidate_outputs(self):
-        for d, n in zip(self.run_dirs, self.run_names):
+        for i, (d, n) in enumerate(zip(self.run_dirs, self.run_names)):
+            if self.run_skip[i] or not os.path.isdir(d):
+                continue
+            if not os.path.isdir(os.path.join(d, "results", n, "time_series")):
+                continue
 
             #remove everything besides results folder
-            for i in os.listdir(d):
-                if 'results' not in i:
-                    self.remove_file_or_dir(os.path.join(d, i))
+            for entry in os.listdir(d):
+                if 'results' not in entry:
+                    self.remove_file_or_dir(os.path.join(d, entry))
 
             #move all results from time_series to root of run directory
-            for i in os.listdir(os.path.join(d,'results', n, 'time_series')):
-
-                shutil.move(os.path.join(d,'results', n, 'time_series', i), os.path.join(d,i))
+            ts_dir = os.path.join(d, 'results', n, 'time_series')
+            for entry in os.listdir(ts_dir):
+                shutil.move(os.path.join(ts_dir, entry), os.path.join(d, entry))
 
             self.remove_file_or_dir(os.path.join(d,'results'))
     
@@ -1125,8 +1222,8 @@ class SensitivityAnalysis():
                         continue
 
                     ax.plot(
-                        filtered_data["Date"],
-                        filtered_data[var],
+                        filtered_data["Date"].to_numpy(),
+                        pd.to_numeric(filtered_data[var], errors="coerce").to_numpy(),
                         label=f"{run_name}",
                     )
                     plotted_any = True

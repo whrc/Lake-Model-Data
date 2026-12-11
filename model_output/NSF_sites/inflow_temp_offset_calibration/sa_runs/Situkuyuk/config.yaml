@@ -1,0 +1,233 @@
+work_dir: /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk
+path_to_model_dir: /home/amullen/LAKE_NSF
+project_name: Situkuyuk-2022-2024-inflow-temp-sa
+n_runs: 41
+plot_depth: null
+max_parallel_runs: 8
+use_leaky_bucket_v2: true
+leaky_bucket_pond: Situkuyuk
+trib_meteo_stem: Situkuyuk-2022-2024
+modules:
+  bgc: false
+  morphometry: false
+  inflows_outflows: true
+inflow_targets:
+- dynamic_level
+- temp
+inflow_init_values:
+- 1
+- 0.0
+inflow_perturbations:
+- - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+- - -20
+  - -19
+  - -18
+  - -17
+  - -16
+  - -15
+  - -14
+  - -13
+  - -12
+  - -11
+  - -10
+  - -9
+  - -8
+  - -7
+  - -6
+  - -5
+  - -4
+  - -3
+  - -2
+  - -1
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 14
+  - 15
+  - 16
+  - 17
+  - 18
+  - 19
+  - 20
+inflow_logparams:
+- - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+- - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+inflow_years: null
+inflow_months: null
+dynamic_level_lake_setup_patch: {}
+generate_inflow_outflow_options:
+  min_level_m: 0.01
+  dttribupdate_days: 1.0
+skip_lake_if_file_exists:
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m20C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m19C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m18C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m17C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m16C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m15C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m14C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m13C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m12C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m11C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m10C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m9C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m8C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m7C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m6C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m5C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m4C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m3C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m2C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_m1C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p0C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p1C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p2C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p3C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p4C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p5C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p6C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p7C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p8C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p9C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p10C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p11C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p12C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p13C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p14C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p15C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p16C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p17C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p18C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p19C.dat
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/Situkuyuk/water_temp_inflow_offset_p20C.dat

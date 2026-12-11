@@ -1,0 +1,12 @@
+pond,inflow_temp_offset_c,water_temp_rmse_c,water_temp_bias_c,n_compare_days,water_temp_file
+TKL884,-5,1.873518582042533,-0.22932946547028116,83,water_temp_inflow_offset_m5C.dat
+TKL884,-4,1.7994590679642422,0.023066140697791303,83,water_temp_inflow_offset_m4C.dat
+TKL884,-3,1.762963735018995,0.15968549330923673,83,water_temp_inflow_offset_m3C.dat
+TKL884,-2,1.7494692432020673,0.43028551237269075,83,water_temp_inflow_offset_m2C.dat
+TKL884,-1,1.8161650598234065,0.6052243542445782,83,water_temp_inflow_offset_m1C.dat
+TKL884,0,1.870928785754703,0.8367521913439759,83,water_temp_inflow_offset_p0C.dat
+TKL884,1,1.9231846374794588,0.9360028536931727,83,water_temp_inflow_offset_p1C.dat
+TKL884,2,2.6814363667128016,0.6307662179885543,83,water_temp_inflow_offset_p2C.dat
+TKL884,3,2.097800289147156,1.345421105562249,83,water_temp_inflow_offset_p3C.dat
+TKL884,4,2.200901901888103,1.5589375335682731,83,water_temp_inflow_offset_p4C.dat
+TKL884,5,2.323790411054866,1.71430473561245,83,water_temp_inflow_offset_p5C.dat

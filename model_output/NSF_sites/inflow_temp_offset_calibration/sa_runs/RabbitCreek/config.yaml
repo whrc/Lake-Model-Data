@@ -1,0 +1,33 @@
+work_dir: /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/RabbitCreek
+path_to_model_dir: /home/amullen/LAKE_NSF
+project_name: RabbitCreek-2022-2024-inflow-temp-sa
+n_runs: 1
+plot_depth: null
+max_parallel_runs: 8
+use_leaky_bucket_v2: true
+leaky_bucket_pond: RabbitCreek
+trib_meteo_stem: RabbitCreek-2022-2024
+modules:
+  bgc: false
+  morphometry: false
+  inflows_outflows: true
+inflow_targets:
+- dynamic_level
+- temp
+inflow_init_values:
+- 1
+- 0.0
+inflow_perturbations:
+- - 1
+- - -10
+inflow_logparams:
+- - 0
+- - 0
+inflow_years: null
+inflow_months: null
+dynamic_level_lake_setup_patch: {}
+generate_inflow_outflow_options:
+  min_level_m: 0.01
+  dttribupdate_days: 1.0
+skip_lake_if_file_exists:
+- /home/amullen/Lake-Model-Data/model_output/NSF_sites/inflow_temp_offset_calibration/sa_runs/RabbitCreek/water_temp_inflow_offset_m10C.dat

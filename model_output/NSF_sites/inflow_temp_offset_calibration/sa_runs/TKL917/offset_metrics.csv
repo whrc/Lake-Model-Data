@@ -1,0 +1,17 @@
+pond,inflow_temp_offset_c,water_temp_rmse_c,water_temp_bias_c,n_compare_days,water_temp_file
+TKL917,-10,2.9607936473432988,0.26521987499407573,84,water_temp_inflow_offset_m10C.dat
+TKL917,-9,2.896682365253887,0.48685290694404737,84,water_temp_inflow_offset_m9C.dat
+TKL917,-8,2.890782499716763,0.6674267389932537,84,water_temp_inflow_offset_m8C.dat
+TKL917,-7,2.9307394160533424,0.8869682835900787,84,water_temp_inflow_offset_m7C.dat
+TKL917,-6,3.0901088583733256,0.958381262529365,84,water_temp_inflow_offset_m6C.dat
+TKL917,-5,2.9801871460555214,1.2634481192458331,84,water_temp_inflow_offset_m5C.dat
+TKL917,-4,3.1795591213725496,1.3314451303730155,84,water_temp_inflow_offset_m4C.dat
+TKL917,-3,3.239449033481168,1.5190849083501976,84,water_temp_inflow_offset_m3C.dat
+TKL917,-2,3.2628478306403745,1.8830822129882936,84,water_temp_inflow_offset_m2C.dat
+TKL917,-1,3.333777810259569,2.0748788086690477,84,water_temp_inflow_offset_m1C.dat
+TKL917,0,3.4206499463541005,2.2602916335496026,84,water_temp_inflow_offset_p0C.dat
+TKL917,1,3.528677649934613,2.4448253706210314,84,water_temp_inflow_offset_p1C.dat
+TKL917,2,3.6701702031043535,2.6503264339662698,84,water_temp_inflow_offset_p2C.dat
+TKL917,3,3.788976878530412,2.6601194190909863,84,water_temp_inflow_offset_p3C.dat
+TKL917,4,3.941747872203843,3.0611773501408717,84,water_temp_inflow_offset_p4C.dat
+TKL917,5,4.012088127462612,3.22035547135119,84,water_temp_inflow_offset_p5C.dat

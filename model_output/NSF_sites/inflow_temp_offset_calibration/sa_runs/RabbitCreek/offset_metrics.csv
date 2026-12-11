@@ -1,0 +1,17 @@
+pond,inflow_temp_offset_c,water_temp_rmse_c,water_temp_bias_c,n_compare_days,water_temp_file
+RabbitCreek,-10,,,0,water_temp_inflow_offset_m10C.dat
+RabbitCreek,-9,2.6755777098125324,-1.1509212602046428,84,water_temp_inflow_offset_m9C.dat
+RabbitCreek,-8,2.5300981653347043,-0.6261359265619046,84,water_temp_inflow_offset_m8C.dat
+RabbitCreek,-7,2.344605469332195,0.06415446604017852,84,water_temp_inflow_offset_m7C.dat
+RabbitCreek,-6,2.3303513856722065,0.5721424136646824,84,water_temp_inflow_offset_m6C.dat
+RabbitCreek,-5,2.476872725503827,1.1778910786791665,84,water_temp_inflow_offset_m5C.dat
+RabbitCreek,-4,2.7926412252894885,1.7340884480138887,84,water_temp_inflow_offset_m4C.dat
+RabbitCreek,-3,3.301602526433733,2.1170791204480155,84,water_temp_inflow_offset_m3C.dat
+RabbitCreek,-2,3.538848208036268,2.80379435921627,84,water_temp_inflow_offset_m2C.dat
+RabbitCreek,-1,3.9857790923592353,3.3194911240912695,84,water_temp_inflow_offset_m1C.dat
+RabbitCreek,0,4.4530561523318575,3.4374659326964285,84,water_temp_inflow_offset_p0C.dat
+RabbitCreek,1,4.896686222368476,4.425310303773808,84,water_temp_inflow_offset_p1C.dat
+RabbitCreek,2,5.418244599165842,4.947045667280754,84,water_temp_inflow_offset_p2C.dat
+RabbitCreek,3,5.92556056693161,5.485380807410714,84,water_temp_inflow_offset_p3C.dat
+RabbitCreek,4,6.434436489132839,6.042030123219246,84,water_temp_inflow_offset_p4C.dat
+RabbitCreek,5,6.841604204268246,6.468498531989088,84,water_temp_inflow_offset_p5C.dat
